@@ -1,0 +1,356 @@
+name: TrainModel-DT-91
+description: Trains RNN with optional FSDP2 via MinIO.
+inputs:
+  - {name: model, type: Model}
+  - {name: train_loader, type: Dataset}
+  - {name: config, type: String}
+  - {name: fsdp2_enabled, type: String, default: 'true', description: 'Enable FSDP2 distributed training'}
+  - {name: minio_endpoint, type: String, default: 'minio-service.kubeflow.svc.cluster.local:9000', description: 'MinIO endpoint'}
+  - {name: minio_access_key, type: String, default: 'minio', description: 'MinIO access key'}
+  - {name: minio_secret_key, type: String, default: 'minio123', description: 'MinIO secret key'}
+  - {name: minio_bucket, type: String, default: 'rnn-training', description: 'MinIO bucket name'}
+  - {name: num_workers, type: String, default: '1', description: 'Number of PyTorchJob workers'}
+outputs:
+  - {name: trained_model, type: Model}
+  - {name: epoch_loss, type: String}
+implementation:
+  container:
+    image: gurpreetgandhi/nesy-factory:v1
+    command:
+      - sh
+      - -c
+      - |
+        python3 -m pip install --quiet kubeflow-training boto3
+
+        cat << 'EOF' > trigger_job.py
+        import argparse
+        import json
+        import os
+        import pickle
+        import sys
+        import uuid
+        import torch
+
+        def print_gpu_details():
+            if torch.cuda.is_available():
+                print("--- GPU Details ---")
+                print(f"CUDA is available: {torch.cuda.is_available()}")
+                print(f"Number of GPUs: {torch.cuda.device_count()}")
+                for i in range(torch.cuda.device_count()):
+                    print(f"GPU {i}: {torch.cuda.get_device_name(i)}")
+                    props = torch.cuda.get_device_properties(i)
+                    print(f"  Memory Total: {props.total_memory / (1024**3):.2f} GB")
+                print("-------------------")
+            else:
+                print("CUDA is not available. Running on CPU.")
+
+        def train_local(args):
+            from nesy_factory.RNNs.simple_rnn import SimpleRNN
+            from nesy_factory.RNNs.gru import GRU
+            print("Starting Local Training")
+            config = json.loads(args.config)
+
+            with open(args.model, 'rb') as f:
+                model_obj = pickle.load(f)
+
+            device = config.get('device', 'cuda' if torch.cuda.is_available() else 'cpu')
+            model_obj.to(device)
+            model_obj.device = torch.device(device)
+
+            with open(args.train_loader, 'rb') as f:
+                train_loader_obj = pickle.load(f)
+            print("Starting Model Training")
+            epoch_loss_data = []
+            for epoch in range(config['epochs']):
+                model_obj.train()
+                total_train_loss = 0
+                for inputs, labels in train_loader_obj:
+                    loss = model_obj.train_step((inputs, labels))
+                    total_train_loss += loss
+
+                avg_train_loss = total_train_loss / len(train_loader_obj)
+                print(f"Epoch {epoch+1:02d}/{config['epochs']} | Train Loss: {avg_train_loss:.6f}")
+                epoch_loss_data.append({'epoch': epoch, 'loss': avg_train_loss})
+
+            output_dir_epoch_loss = os.path.dirname(args.epoch_loss)
+            if output_dir_epoch_loss and not os.path.exists(output_dir_epoch_loss):
+                os.makedirs(output_dir_epoch_loss, exist_ok=True)
+            with open(args.epoch_loss, 'w') as f:
+                f.write(json.dumps(epoch_loss_data))
+            print("Finished Model Training")
+
+            os.makedirs(os.path.dirname(args.trained_model), exist_ok=True)
+            torch.save(model_obj.state_dict(), args.trained_model)
+            print(f"Saved trained model to {args.trained_model}")
+
+        def train_func_distributed():
+            import os
+            import sys
+            import subprocess
+            import json
+            import pickle
+
+            # FIX 1: Install boto3 inside worker pod
+            subprocess.check_call([sys.executable, "-m", "pip", "install", "--quiet", "boto3"])
+
+            import torch
+            import torch.nn as nn
+            import torch.distributed as dist
+            import boto3
+            from botocore.client import Config
+            from torch.utils.data import DistributedSampler, DataLoader, TensorDataset
+            from torch.distributed.fsdp import fully_shard
+            from nesy_factory.RNNs.simple_rnn import SimpleRNN
+            from nesy_factory.RNNs.gru import GRU
+
+            local_rank = int(os.environ.get("LOCAL_RANK", 0))
+            print(f"Worker process started (Local Rank: {local_rank}). Torch version: {torch.__version__}")
+
+            dist.init_process_group(backend="nccl")
+            local_rank = int(os.environ.get("LOCAL_RANK", 0))
+            rank = dist.get_rank()
+            device = torch.device(f"cuda:{local_rank}" if torch.cuda.is_available() else "cpu")
+            print(f"Distributed Training - RANK: {rank}, LOCAL: {local_rank}")
+
+            minio_endpoint    = os.environ["MINIO_ENDPOINT"]
+            minio_access_key  = os.environ["MINIO_ACCESS_KEY"]
+            minio_secret_key  = os.environ["MINIO_SECRET_KEY"]
+            minio_bucket      = os.environ["MINIO_BUCKET"]
+            job_prefix        = os.environ["JOB_PREFIX"]
+            config_str        = os.environ["KF_CONFIG"]
+            trained_model_key = os.environ["KF_TRAINED_MODEL_KEY"]
+            epoch_loss_key    = os.environ["KF_EPOCH_LOSS_KEY"]
+
+            s3 = boto3.client(
+                "s3",
+                endpoint_url=f"http://{minio_endpoint}",
+                aws_access_key_id=minio_access_key,
+                aws_secret_access_key=minio_secret_key,
+                config=Config(signature_version="s3v4"),
+                region_name="us-east-1",
+            )
+
+            local_model_path  = f"/tmp/worker_{rank}_model.pkl"
+            local_loader_path = f"/tmp/worker_{rank}_train_loader.pkl"
+
+            s3.download_file(minio_bucket, f"{job_prefix}/inputs/model.pkl",        local_model_path)
+            s3.download_file(minio_bucket, f"{job_prefix}/inputs/train_loader.pkl", local_loader_path)
+            print(f"Rank {rank}: Downloaded inputs from MinIO")
+
+            config = json.loads(config_str)
+
+            with open(local_model_path, 'rb') as f:
+                model_obj = pickle.load(f)
+
+            model_obj.to(device)
+            model_obj.device = device
+
+            if hasattr(model_obj, 'layers'):
+                for layer in model_obj.layers:
+                    fully_shard(layer)
+            elif hasattr(model_obj, 'rnn'):
+                fully_shard(model_obj.rnn)
+                fully_shard(model_obj.fc)
+            elif hasattr(model_obj, 'gru'):
+                fully_shard(model_obj.gru)
+                fully_shard(model_obj.fc)
+
+            fully_shard(model_obj)
+            model = model_obj
+
+            model.optimizer = None
+            if hasattr(model, '_init_optimizer_and_criterion'):
+                model._init_optimizer_and_criterion()
+
+            # FIX 2: Handle both list and DataLoader
+            with open(local_loader_path, 'rb') as f:
+                train_loader_orig = pickle.load(f)
+
+            if isinstance(train_loader_orig, list):
+                print(f"Rank {rank}: train_loader is a list, converting to TensorDataset")
+                all_inputs = torch.cat([
+                    item[0] if isinstance(item[0], torch.Tensor) else torch.tensor(item[0])
+                    for item in train_loader_orig
+                ])
+                all_labels = torch.cat([
+                    item[1] if isinstance(item[1], torch.Tensor) else torch.tensor(item[1])
+                    for item in train_loader_orig
+                ])
+                dataset    = TensorDataset(all_inputs, all_labels)
+                batch_size = max(item[0].shape[0] for item in train_loader_orig)
+                print(f"Rank {rank}: Converted, batch_size={batch_size}")
+            else:
+                print(f"Rank {rank}: train_loader is a DataLoader")
+                dataset    = train_loader_orig.dataset
+                batch_size = train_loader_orig.batch_size
+
+            sampler      = DistributedSampler(dataset)
+            train_loader = DataLoader(dataset, batch_size=batch_size, sampler=sampler)
+
+            optimizer = model.optimizer
+            criterion = model.criterion
+            epoch_loss_data = []
+
+            for epoch in range(config['epochs']):
+                model.train()
+                sampler.set_epoch(epoch)
+                total_loss = torch.zeros(1, device=device)
+
+                for inputs, labels in train_loader:
+                    inputs, labels = inputs.to(device), labels.to(device)
+                    optimizer.zero_grad()
+                    outputs = model(inputs)
+                    loss = criterion(outputs, labels)
+                    loss.backward()
+                    optimizer.step()
+                    total_loss += loss.detach() * inputs.size(0)
+
+                dist.all_reduce(total_loss, op=dist.ReduceOp.SUM)
+
+                if rank == 0:
+                    avg_loss = total_loss.item() / len(dataset)
+                    print(f"Epoch {epoch+1}/{config['epochs']} Loss: {avg_loss}")
+                    epoch_loss_data.append({'epoch': epoch, 'loss': avg_loss})
+
+            if rank == 0:
+                tmp_model_path = "/tmp/trained_model.pt"
+                tmp_loss_path  = "/tmp/epoch_loss.json"
+
+                torch.save(model.state_dict(), tmp_model_path)
+                with open(tmp_loss_path, 'w') as f:
+                    f.write(json.dumps(epoch_loss_data))
+
+                s3.upload_file(tmp_model_path, minio_bucket, trained_model_key)
+                s3.upload_file(tmp_loss_path,  minio_bucket, epoch_loss_key)
+                print(f"Rank 0: Uploaded model to minio://{minio_bucket}/{trained_model_key}")
+
+            dist.barrier()
+            if dist.is_initialized():
+                dist.destroy_process_group()
+
+        if __name__ == "__main__":
+            print_gpu_details()
+            parser = argparse.ArgumentParser()
+            parser.add_argument('--model',            type=str, required=True)
+            parser.add_argument('--train_loader',     type=str, required=True)
+            parser.add_argument('--config',           type=str, required=True)
+            parser.add_argument('--trained_model',    type=str, required=True)
+            parser.add_argument('--epoch_loss',       type=str, required=True)
+            parser.add_argument('--fsdp2_enabled',    type=str, default='true')
+            parser.add_argument('--minio_endpoint',   type=str, default='minio-service.kubeflow.svc.cluster.local:9000')
+            parser.add_argument('--minio_access_key', type=str, default='minio')
+            parser.add_argument('--minio_secret_key', type=str, default='minio123')
+            parser.add_argument('--minio_bucket',     type=str, default='rnn-training')
+            parser.add_argument('--num_workers',      type=str, default='1')
+            args = parser.parse_args()
+
+            if args.fsdp2_enabled.lower() == 'true':
+                import boto3
+                from botocore.client import Config
+                from kubeflow.training import TrainingClient
+
+                job_prefix = f"job-{uuid.uuid4().hex[:8]}"
+                bucket     = args.minio_bucket
+
+                minio_client = boto3.client(
+                    "s3",
+                    endpoint_url=f"http://{args.minio_endpoint}",
+                    aws_access_key_id=args.minio_access_key,
+                    aws_secret_access_key=args.minio_secret_key,
+                    config=Config(signature_version="s3v4"),
+                    region_name="us-east-1",
+                )
+
+                existing = [b["Name"] for b in minio_client.list_buckets().get("Buckets", [])]
+                if bucket not in existing:
+                    minio_client.create_bucket(Bucket=bucket)
+                    print(f"Created bucket: {bucket}")
+
+                print(f"Uploading inputs to MinIO: {job_prefix}/inputs/")
+                minio_client.upload_file(args.model,        bucket, f"{job_prefix}/inputs/model.pkl")
+                minio_client.upload_file(args.train_loader, bucket, f"{job_prefix}/inputs/train_loader.pkl")
+
+                trained_model_key = f"{job_prefix}/outputs/model.pt"
+                epoch_loss_key    = f"{job_prefix}/outputs/loss.json"
+                num_workers       = int(args.num_workers) if args.num_workers and args.num_workers.strip().isdigit() else 1
+
+                job_name = f"rnn-fsdp2-{uuid.uuid4().hex[:6]}"
+                client   = TrainingClient(namespace="admin")
+
+                env_vars = {
+                    "MINIO_ENDPOINT":        args.minio_endpoint,
+                    "MINIO_ACCESS_KEY":      args.minio_access_key,
+                    "MINIO_SECRET_KEY":      args.minio_secret_key,
+                    "MINIO_BUCKET":          bucket,
+                    "JOB_PREFIX":            job_prefix,
+                    "KF_CONFIG":             args.config,
+                    "KF_TRAINED_MODEL_KEY":  trained_model_key,
+                    "KF_EPOCH_LOSS_KEY":     epoch_loss_key,
+                }
+
+                print(f"Submitting PyTorchJob: {job_name} with {num_workers} workers")
+                client.create_job(
+                    name=job_name,
+                    train_func=train_func_distributed,
+                    base_image="kushagra4761/nesy-factory-gpu:t2.6v2",
+                    num_workers=num_workers,
+                    resources_per_worker={
+                        "nvidia.com/gpu": "1",
+                        "cpu": "0.5",
+                        "memory": "8Gi"
+                    },
+                    env_vars=env_vars,
+                )
+
+                print(f"Waiting for PyTorchJob {job_name} to complete...")
+                client.wait_for_job_conditions(name=job_name)
+
+                if not client.is_job_succeeded(name=job_name):
+                    raise RuntimeError(f"PyTorchJob {job_name} failed. Check worker pod logs.")
+
+                print("Downloading outputs from MinIO...")
+                output_dir = os.path.dirname(args.trained_model)
+                if output_dir:
+                    os.makedirs(output_dir, exist_ok=True)
+                minio_client.download_file(bucket, trained_model_key, args.trained_model)
+
+                epoch_loss_dir = os.path.dirname(args.epoch_loss)
+                if epoch_loss_dir:
+                    os.makedirs(epoch_loss_dir, exist_ok=True)
+                try:
+                    minio_client.download_file(bucket, epoch_loss_key, args.epoch_loss)
+                except Exception:
+                    with open(args.epoch_loss, 'w') as f:
+                        f.write("[]")
+
+                print(f"Distributed job completed. Model saved to {args.trained_model}")
+
+            else:
+                train_local(args)
+
+        EOF
+
+        python3 trigger_job.py \
+          --model "$0" \
+          --train_loader "$1" \
+          --config "$2" \
+          --trained_model "$3" \
+          --epoch_loss "$4" \
+          --fsdp2_enabled "$5" \
+          --minio_endpoint "$6" \
+          --minio_access_key "$7" \
+          --minio_secret_key "$8" \
+          --minio_bucket "$9" \
+          --num_workers "${10}"
+    args:
+      - {inputPath: model}
+      - {inputPath: train_loader}
+      - {inputValue: config}
+      - {outputPath: trained_model}
+      - {outputPath: epoch_loss}
+      - {inputValue: fsdp2_enabled}
+      - {inputValue: minio_endpoint}
+      - {inputValue: minio_access_key}
+      - {inputValue: minio_secret_key}
+      - {inputValue: minio_bucket}
+      - {inputValue: num_workers}
