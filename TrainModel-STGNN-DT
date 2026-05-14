@@ -169,7 +169,7 @@ implementation:
                     num_workers=num_workers,
                     resources_per_worker={
                         "nvidia.com/gpu": "1",
-                        "cpu": "0.5",
+                        "cpu": "0.1",
                         "memory": "8Gi"
                     },
                     env_vars=env_vars,
